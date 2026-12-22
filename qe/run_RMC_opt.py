@@ -1,0 +1,180 @@
+#partition=main
+#nprocshared=32
+#mem=4000MB
+
+import argparse
+import os
+import re
+import sys
+import pathlib
+import pickle
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
+from qe import sanitize, folder_exist, update_db
+
+import numpy as np
+from ase.optimize import GPMin, BFGS
+import ase.db as db
+from ase.calculators.mixing import SumCalculator
+from ase.parallel import parprint, world, barrier
+from ase import Atoms
+from ase.calculators.espresso import Espresso, EspressoProfile
+from ase.io import read, write
+from ase.io.espresso import write_espresso_in, read_espresso_out
+from ase.optimize import LBFGS
+#from dftd4.ase import DFTD4
+
+
+def optimiser_observer(atoms: Atoms, db_dir: str, db_id: int, goals: list[float]) -> None:
+    global next_goal
+    if next_goal != goals[0] and max([np.linalg.norm(force) for force in atoms.get_forces()]):
+        next_goal = [goal for goal in goals if goal < next_goal][-1]
+        if world.rank == 0: update_db(db_dir, dict(id=db_id, atoms=atoms.copy(), relaxed=True, vibration=False, vib_en=False))
+
+
+def main(db_id: int, db_dir: str, fmax: float = 0.3, restart: bool = False):
+
+    # read from  database
+    if not os.path.basename(db_dir) in os.listdir(db_path if len(db_path := os.path.dirname(db_dir))>0 else '.'): raise FileNotFoundError("Can't find database")
+    with db.connect(db_dir) as db_obj:
+        row = db_obj.get(selection=f'id={db_id}')
+        atoms: Atoms = row.toatoms()
+        functional = row.get('xc')
+        structure_str = row.get('structure_str')
+        adsorbate_str = row.get('adsorbate_str')
+        dftd4_bool = row.get('dftd4')
+        dft_calc_pickle = eval(row.data.get('dft_calc_pickle'))
+        # pickle lets you retrieve python dicts into files and vice-versa
+        # as a file, it can be stored in the db too
+        initial_fmax = row.get('fmax')
+
+    parprint(f'outstd of opt calculation for db entry {db_id} with structure: {structure_str}, adsorbate: {adsorbate_str} and functional: {functional}')
+
+    functional_folder = sanitize(functional) + ('_D4' if dftd4_bool else '')
+    if world.rank == 0: folder_exist(functional_folder)
+
+    dft_calc_dict = pickle.loads(dft_calc_pickle)
+
+    dft_calc_dict['txt'] = f'{functional_folder}/opt_id{db_id}_{structure_str}_{adsorbate_str}.txt'
+
+
+
+
+    #if dftd4_bool: calc = SumCalculator([DFTD4(method=functional), GPAW(**dft_calc_dict)])
+    #else: calc = GPAW(**dft_calc_dict)
+    #atoms.calc = calc
+
+
+    # test data
+    # atoms = read("/home/lanna/PycharmProjects/DFT_U_test_calculations/benz.xyz")
+
+    all_pseudopotentials = {
+        'C': 'C.pbe-n-kjpaw_psl.1.0.0.UPF',
+        'H': 'H.pbe-rrkjus_psl.1.0.0.UPF',
+        'N': 'N.pbe-n-radius_5.UPF',
+        "Mn": "mn_pbe_v1.5.uspp.F.UPF",
+    }
+    pseudopotentials = {}
+    for el in set(atoms.get_chemical_symbols()):
+        if el not in all_pseudopotentials:
+            print("Missing pseudopotentials for el:", el)
+        else:
+            pseudopotentials[el] = all_pseudopotentials[el]
+
+    # Optionally create profile to override paths in ASE configuration:
+    profile = EspressoProfile(
+        command='mpirun -np 4 /home/lanna/qe-7.4.1/bin/pw.x', pseudo_dir='/home/lanna/SSSP_1.3.0_PBE_efficiency/'
+    )
+    input_data = {
+        'calculation': 'scf',
+        'restart_mode': 'from_scratch',
+        'outdir': './out',
+        'tprnfor': True,
+        'etot_conv_thr': 1e-4,
+        'forc_conv_thr': 1e-3,
+        'verbosity': 'high',
+        'ecutwfc': 60,
+        'ecutrho': 480,
+        'occupations': 'smearing',
+        'degauss': 0.02,
+        'smearing': 'mv',
+        'nspin': 2,
+        'starting_magnetization(1)': 0.5,
+        'conv_thr': 1e-10,
+        'electron_maxstep': 100,
+        'mixing_beta': 0.4,
+        'ion_dynamics': 'bfgs',
+        'ion_positions': 'default',
+    }  # This flat dictionary will be converted to a nested dictionary where, for example, "calculation" will be put into the "control" section
+    # 'verbosity': 'high' - not always needed, but needed for Hubbard hp.x calculations, and for some post-processing
+    # dynamics, positions and maxstep will only be used for relax calculations
+    # for relax, remember to add nstep=1000 so the calculation has enough to go until convergency
+    atoms.get_chemical_symbols()
+    calc = Espresso(profile=profile, input_data=input_data, kpts=None, pseudopotentials=pseudopotentials)
+
+
+    atoms.calc = calc
+    energy = atoms.get_potential_energy()
+    print(energy)
+
+
+
+
+
+
+    if isinstance(fmax, float) or isinstance(fmax, int): fmax = [fmax]
+    fmax = sorted(fmax)
+
+    if len(fmax) > 1:
+        global next_goal
+        if initial_fmax:
+            goals = [goal for goal in fmax if goal < initial_fmax and not restart]
+        else: goals = fmax
+        next_goal = fmax[-1]
+    else: goals = fmax
+
+    # define optimizer
+    #dyn = GPMin(atoms, trajectory=None)
+    dyn = BFGS(atoms, trajectory=None)
+    if len(fmax) > 1: dyn.attach(optimiser_observer,
+                                 atoms=atoms,
+                                 db_dir=db_dir,
+                                 db_id=db_id,
+                                 goals=goals
+                                 )
+    barrier()
+    # run relaxation to a maximum force of 0.03 eV / Angstroms
+    dyn.run(fmax=goals[0])
+    if world.rank == 0: update_db(db_dir, dict(id=db_id, atoms=atoms, relaxed=True, vibration=False, vib_en=False))
+
+#    for i, fm in enumerate(fmax):
+#        if initial_fmax is not None and initial_fmax < fm and initial_fmax != 0: continue
+#        parprint(f'Starting {i+1} opt calculations with fmax={fm}')
+#        dft_calc_dict['txt'] = f'{functional_folder}/opt_id{db_id}_{structure_str}_{adsorbate_str}_{fm}fm.txt'
+#        if dftd4_bool: calc = SumCalculator([DFTD4(method=functional), GPAW(**dft_calc_dict)])
+#        else: calc = GPAW(**pickle.loads(dft_calc_pickle))
+#        atoms.set_calculator(calc)
+#        barrier()
+        # define optimizer
+#        dyn = GPMin(atoms, trajectory=None)
+        # run relaxation to a maximum force of 0.03 eV / Angstroms
+#        dyn.run(fmax=fm)
+#        if world.rank == 0: update_db(db_dir, dict(id=db_id, atoms=atoms, relaxed=True, vibration=False, vib_en=False))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('data_base_id',type=int)
+    parser.add_argument('database', help='directory to the database.')
+    parser.add_argument('--fmax', '-fm', default=0.3, type=float, nargs='+', help='state the fmax to use and if multiple runs the optimisation sequentially for each maximum force.')
+    parser.add_argument('--restart', '-R', action='store_true', default=False)
+    args = parser.parse_args()
+
+    # this is for testing all structures in db
+    # for i in range (1, 21):
+    #     try:
+    #         main(i, args.database, fmax=args.fmax, restart=args.restart)
+    #     except Exception as e:
+    #         print(f"id {i} failed: {e}")
+
+    main(args.data_base_id, args.database, fmax=args.fmax, restart=args.restart)

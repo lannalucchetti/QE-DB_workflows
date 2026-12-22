@@ -9,7 +9,7 @@ import pathlib
 import pickle
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
-from Robson_complexes import sanitize, folder_exist, update_db
+from . import sanitize, folder_exist, update_db
 
 import numpy as np
 from ase.optimize import GPMin, BFGS
@@ -17,8 +17,10 @@ import ase.db as db
 from ase.calculators.mixing import SumCalculator
 from ase.parallel import parprint, world, barrier
 from ase import Atoms
-from gpaw import GPAW, PW, Davidson
-from gpaw.utilities import h2gpts
+from ase.calculators.espresso import Espresso, EspressoProfile
+from ase.io import read, write
+from ase.io.espresso import write_espresso_in, read_espresso_out
+from ase.optimize import LBFGS
 from dftd4.ase import DFTD4
 
 
@@ -41,6 +43,8 @@ def main(db_id: int, db_dir: str, fmax: float = 0.3, restart: bool = False):
         adsorbate_str = row.get('adsorbate_str')
         dftd4_bool = row.get('dftd4')
         dft_calc_pickle = eval(row.data.get('dft_calc_pickle'))
+        # pickle lets you retrieve python dicts into files and vice-versa
+        # as a file, it can be stored in the db too
         initial_fmax = row.get('fmax')
 
     parprint(f'outstd of opt calculation for db entry {db_id} with structure: {structure_str}, adsorbate: {adsorbate_str} and functional: {functional}')
